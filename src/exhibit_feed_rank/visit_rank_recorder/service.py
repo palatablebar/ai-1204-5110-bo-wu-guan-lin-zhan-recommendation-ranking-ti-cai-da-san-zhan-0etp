@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Sequence
 
 from exhibit_feed_rank.closing_decay_boost.contracts import ClosingScheduleResult
 from exhibit_feed_rank.core.gallery_wal_db import GalleryWalStore
@@ -12,7 +13,7 @@ from exhibit_feed_rank.curator_quota_book.contracts import (
 )
 
 from .contracts import ReconciliationReport, RecordedScheduleLedger
-from .recorder import VisitRankReconciler
+from .recorder import VisitRankReconciler, build_hall_distribution
 
 
 class VisitRankRecorderService:
@@ -20,6 +21,14 @@ class VisitRankRecorderService:
 
     def __init__(self, store: GalleryWalStore) -> None:
         self._reconciler = VisitRankReconciler(store=store)
+
+    @staticmethod
+    def build_hall_distribution(
+        schedule_result: ClosingScheduleResult,
+        policy: GalleryQuotaPolicy,
+    ) -> dict:
+        """Public hall-distribution aggregation shared by the ranking entry and ledger."""
+        return build_hall_distribution(schedule_result, policy)
 
     def record_and_reconcile(
         self,
@@ -29,6 +38,8 @@ class VisitRankRecorderService:
         slot_allocation: ThemeSlotAllocation,
         export_path: str | Path | None = None,
         batch_id: str | None = None,
+        hall_yield_demoted_ids: Sequence[str] = (),
+        hall_waitlist_yielded_ids: Sequence[str] = (),
     ) -> RecordedScheduleLedger:
         return self._reconciler.record(
             visitor_id=visitor_id,
@@ -37,6 +48,8 @@ class VisitRankRecorderService:
             slot_allocation=slot_allocation,
             export_path=export_path,
             batch_id=batch_id,
+            hall_yield_demoted_ids=hall_yield_demoted_ids,
+            hall_waitlist_yielded_ids=hall_waitlist_yielded_ids,
         )
 
     def preview_reconciliation(
@@ -46,6 +59,8 @@ class VisitRankRecorderService:
         schedule_result: ClosingScheduleResult,
         policy: GalleryQuotaPolicy,
         slot_allocation: ThemeSlotAllocation,
+        hall_yield_demoted_ids: Sequence[str] = (),
+        hall_waitlist_yielded_ids: Sequence[str] = (),
     ) -> ReconciliationReport:
         return self._reconciler.reconcile(
             batch_id=batch_id,
@@ -53,6 +68,8 @@ class VisitRankRecorderService:
             schedule=schedule_result,
             policy=policy,
             slot_allocation=slot_allocation,
+            hall_yield_demoted_ids=hall_yield_demoted_ids,
+            hall_waitlist_yielded_ids=hall_waitlist_yielded_ids,
         )
 
     def fetch_ledger(self, batch_id: str) -> RecordedScheduleLedger | None:

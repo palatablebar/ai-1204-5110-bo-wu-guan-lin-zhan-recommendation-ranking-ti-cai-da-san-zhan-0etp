@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Mapping
+from typing import Any, Mapping
 
 from exhibit_feed_rank.core.gallery_wal_db import (
     GalleryWalStore,
@@ -118,6 +118,13 @@ class CuratorQuotaLedger:
         self.store = store
 
     def _row_to_policy(self, row) -> GalleryQuotaPolicy:
+        def _row_value(key: str, default: Any) -> Any:
+            try:
+                return row[key]
+            except (IndexError, KeyError):
+                return default
+
+        adjacency_raw = _row_value("hall_adjacency_required", 1)
         return GalleryQuotaPolicy(
             policy_id=str(row["policy_id"]),
             version=int(row["version"]),
@@ -129,6 +136,9 @@ class CuratorQuotaLedger:
             updated_by=str(row["updated_by"]),
             updated_at=str(row["updated_at"]),
             reason=str(row["reason"]),
+            hall_crowd_yield_threshold=float(_row_value("crowd_yield_threshold", 0.9)),
+            hall_yield_score_multiplier=float(_row_value("hall_yield_score_multiplier", 0.6)),
+            hall_adjacency_required=bool(int(adjacency_raw)) if adjacency_raw is not None else True,
         )
 
     def ensure_seeded(self, snapshot: PolicyConfigSnapshot) -> GalleryQuotaPolicy:
@@ -145,8 +155,10 @@ class CuratorQuotaLedger:
                 """
                 INSERT INTO quota_policies (
                     policy_id, version, total_slots, window_size, max_per_theme_in_window,
-                    hall_caps_json, theme_weights_json, updated_by, updated_at, reason
-                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hall_caps_json, theme_weights_json,
+                    crowd_yield_threshold, hall_yield_score_multiplier, hall_adjacency_required,
+                    updated_by, updated_at, reason
+                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     snapshot.policy_id,
@@ -155,6 +167,9 @@ class CuratorQuotaLedger:
                     snapshot.max_per_theme_in_window,
                     json.dumps(snapshot.hall_caps, ensure_ascii=False, sort_keys=True),
                     json.dumps(snapshot.theme_weights, ensure_ascii=False, sort_keys=True),
+                    float(snapshot.hall_crowd_yield_threshold),
+                    float(snapshot.hall_yield_score_multiplier),
+                    1 if snapshot.hall_adjacency_required else 0,
                     snapshot.updated_by,
                     now,
                     snapshot.reason,
@@ -235,6 +250,22 @@ class CuratorQuotaLedger:
             if request.theme_weights:
                 merged_weights = {str(k).strip().lower(): float(v) for k, v in request.theme_weights.items()}
 
+            next_yield_threshold = current.hall_crowd_yield_threshold
+            if request.hall_crowd_yield_threshold is not None:
+                next_yield_threshold = float(request.hall_crowd_yield_threshold)
+                if not math.isfinite(next_yield_threshold) or not (0.0 <= next_yield_threshold <= 1.0):
+                    raise ValueError("hall_crowd_yield_threshold must be a finite ratio within [0, 1]")
+
+            next_yield_multiplier = current.hall_yield_score_multiplier
+            if request.hall_yield_score_multiplier is not None:
+                next_yield_multiplier = float(request.hall_yield_score_multiplier)
+                if not math.isfinite(next_yield_multiplier) or not (0.0 <= next_yield_multiplier <= 1.0):
+                    raise ValueError("hall_yield_score_multiplier must be a finite ratio within [0, 1]")
+
+            next_adjacency_required = current.hall_adjacency_required
+            if request.hall_adjacency_required is not None:
+                next_adjacency_required = bool(request.hall_adjacency_required)
+
             next_version = current.version + 1
             allocation = allocate_theme_slots_hamilton(
                 merged_weights,
@@ -251,6 +282,9 @@ class CuratorQuotaLedger:
                     max_per_theme_in_window = ?,
                     hall_caps_json = ?,
                     theme_weights_json = ?,
+                    crowd_yield_threshold = ?,
+                    hall_yield_score_multiplier = ?,
+                    hall_adjacency_required = ?,
                     updated_by = ?,
                     updated_at = ?,
                     reason = ?
@@ -263,6 +297,9 @@ class CuratorQuotaLedger:
                     next_max_in_win,
                     json.dumps(merged_caps, ensure_ascii=False, sort_keys=True),
                     json.dumps(merged_weights, ensure_ascii=False, sort_keys=True),
+                    next_yield_threshold,
+                    next_yield_multiplier,
+                    1 if next_adjacency_required else 0,
                     request.updated_by,
                     now,
                     request.reason,

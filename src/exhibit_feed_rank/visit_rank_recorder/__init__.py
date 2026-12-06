@@ -5,6 +5,7 @@ from .contracts import (
     ReconciliationReport,
     RecordedScheduleLedger,
 )
+from .recorder import build_hall_distribution
 from .service import VisitRankRecorderService
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "ReconciliationReport",
     "RecordedScheduleLedger",
     "VisitRankRecorderService",
+    "build_hall_distribution",
 ]

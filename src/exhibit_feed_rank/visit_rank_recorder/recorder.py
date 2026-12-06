@@ -6,9 +6,14 @@ import json
 import math
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from exhibit_feed_rank.closing_decay_boost.contracts import ClosingScheduleResult
+from exhibit_feed_rank.closing_decay_boost import (
+    count_adjacent_hall_violations,
+    hall_counts,
+    hall_multiset_feasible,
+)
 from exhibit_feed_rank.core.gallery_wal_db import (
     GalleryWalStore,
     utc_now_iso,
@@ -26,6 +31,63 @@ from .contracts import (
 )
 
 
+def build_hall_distribution(
+    schedule: ClosingScheduleResult,
+    policy: GalleryQuotaPolicy,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate the final schedule's per-hall placement and live crowding snapshot.
+
+    One entry per hall appearing in the终排: selected count, final positions, the effective
+    policy/physical cap, peak reported live occupancy and whether the hall crossed the
+    90% crowd-yield threshold under the active policy version.
+    """
+    threshold = float(getattr(policy, "hall_crowd_yield_threshold", 0.9))
+    if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        threshold = 0.9
+
+    distribution: dict[str, dict[str, Any]] = {}
+    for position, item in enumerate(schedule.ranked_items, start=1):
+        hall_id = str(item.hall_id)
+        entry = distribution.setdefault(
+            hall_id,
+            {
+                "selected_count": 0,
+                "positions": [],
+                "policy_cap": policy.hall_caps.get(hall_id),
+                "effective_hall_cap": None,
+                "physical_cap_peak": 0,
+                "live_visitors_peak": 0,
+                "occupancy_ratio_peak": 0.0,
+                "at_yield_threshold": False,
+            },
+        )
+        entry["selected_count"] += 1
+        entry["positions"].append(position)
+
+        mixed = item.mixed_item
+        if mixed is not None:
+            decision = mixed.arbitrated.decision
+            if decision is not None:
+                entry["effective_hall_cap"] = int(decision.effective_hall_cap)
+                entry["live_visitors_peak"] = max(
+                    int(entry["live_visitors_peak"]), int(decision.hall_live_visitors)
+                )
+                entry["occupancy_ratio_peak"] = max(
+                    float(entry["occupancy_ratio_peak"]), float(decision.hall_occupancy_ratio)
+                )
+            candidate = mixed.arbitrated.scored.candidate
+            if candidate is not None:
+                entry["physical_cap_peak"] = max(
+                    int(entry["physical_cap_peak"]), int(candidate.hall_capacity)
+                )
+
+    for entry in distribution.values():
+        occupancy = float(entry["occupancy_ratio_peak"])
+        entry["occupancy_ratio_peak"] = round(occupancy, 6)
+        entry["at_yield_threshold"] = bool(occupancy + 1e-12 >= threshold)
+    return distribution
+
+
 class VisitRankReconciler:
     """Validates exhibition ranking invariants and persists reconciled ledgers to SQLite WAL."""
 
@@ -39,6 +101,8 @@ class VisitRankReconciler:
         schedule: ClosingScheduleResult,
         policy: GalleryQuotaPolicy,
         slot_allocation: ThemeSlotAllocation,
+        hall_yield_demoted_ids: Sequence[str] = (),
+        hall_waitlist_yielded_ids: Sequence[str] = (),
     ) -> ReconciliationReport:
         items = schedule.ranked_items
         actual_counts: dict[str, int] = {}
@@ -130,6 +194,37 @@ class VisitRankReconciler:
             )
         )
 
+        # 7. Hall adjacency de-stacking: no two adjacent final positions may share a hall.
+        halls = [it.hall_id for it in items]
+        hall_violations = count_adjacent_hall_violations(halls)
+        hall_feasible = hall_multiset_feasible(halls)
+        hall_distribution = build_hall_distribution(schedule, policy)
+        hall_threshold = float(getattr(policy, "hall_crowd_yield_threshold", 0.9))
+        if hall_violations == 0:
+            hall_adjacency_ok = True
+            hall_detail = f"no adjacent same-hall stack across {len(items)} final positions"
+        elif not hall_feasible:
+            top_hall, top_count = max(hall_counts(halls).items(), key=lambda kv: (kv[1], kv[0]))
+            hall_adjacency_ok = True
+            hall_detail = (
+                f"{hall_violations} unavoidable adjacent same-hall pair(s); hall '{top_hall}' has "
+                f"{top_count}/{len(items)} exhibits which exceeds the rearrangeable bound "
+                f"(ceil({len(items)}/2)); safe degradation, no feasible de-stacking exists"
+            )
+        else:
+            hall_adjacency_ok = False
+            hall_detail = (
+                f"{hall_violations} adjacent same-hall pair(s) remain despite a feasible hall multiset; "
+                f"hall distribution={hall_counts(halls)}"
+            )
+        checks.append(
+            InvariantCheckItem(
+                name="hall_adjacency_no_consecutive_stack",
+                passed=hall_adjacency_ok,
+                detail=hall_detail,
+            )
+        )
+
         all_passed = all(c.passed for c in checks)
         return ReconciliationReport(
             batch_id=batch_id,
@@ -141,6 +236,12 @@ class VisitRankReconciler:
             actual_theme_counts=actual_counts,
             checks=tuple(checks),
             all_passed=all_passed,
+            hall_adjacency_violations=hall_violations,
+            hall_adjacency_preserved=(hall_violations == 0),
+            hall_distribution=hall_distribution,
+            hall_yield_threshold=hall_threshold,
+            hall_yield_demoted_ids=tuple(hall_yield_demoted_ids),
+            hall_waitlist_yielded_ids=tuple(hall_waitlist_yielded_ids),
         )
 
     def record(
@@ -151,6 +252,8 @@ class VisitRankReconciler:
         slot_allocation: ThemeSlotAllocation,
         export_path: str | Path | None = None,
         batch_id: str | None = None,
+        hall_yield_demoted_ids: Sequence[str] = (),
+        hall_waitlist_yielded_ids: Sequence[str] = (),
     ) -> RecordedScheduleLedger:
         resolved_batch_id = batch_id or f"rank_{uuid.uuid4().hex[:12]}"
         created_at = utc_now_iso()
@@ -160,6 +263,8 @@ class VisitRankReconciler:
             schedule=schedule,
             policy=policy,
             slot_allocation=slot_allocation,
+            hall_yield_demoted_ids=hall_yield_demoted_ids,
+            hall_waitlist_yielded_ids=hall_waitlist_yielded_ids,
         )
         serialized_items = tuple(item.to_dict() for item in schedule.ranked_items)
 
@@ -228,6 +333,15 @@ class VisitRankReconciler:
             actual_theme_counts={str(k): int(v) for k, v in report_dict["actual_theme_counts"].items()},
             checks=checks,
             all_passed=bool(report_dict["all_passed"]),
+            hall_adjacency_violations=int(report_dict.get("hall_adjacency_violations", 0)),
+            hall_adjacency_preserved=bool(report_dict.get("hall_adjacency_preserved", True)),
+            hall_distribution={
+                str(hall_id): dict(entry)
+                for hall_id, entry in (report_dict.get("hall_distribution") or {}).items()
+            },
+            hall_yield_threshold=float(report_dict.get("hall_yield_threshold", 0.9)),
+            hall_yield_demoted_ids=tuple(report_dict.get("hall_yield_demoted_ids", ())),
+            hall_waitlist_yielded_ids=tuple(report_dict.get("hall_waitlist_yielded_ids", ())),
         )
         return RecordedScheduleLedger(
             batch_id=str(row["batch_id"]),

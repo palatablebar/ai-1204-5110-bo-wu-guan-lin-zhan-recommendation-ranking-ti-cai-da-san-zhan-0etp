@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -31,6 +31,12 @@ class ReconciliationReport:
     actual_theme_counts: dict[str, int]
     checks: tuple[InvariantCheckItem, ...]
     all_passed: bool
+    hall_adjacency_violations: int = 0
+    hall_adjacency_preserved: bool = True
+    hall_distribution: dict[str, dict[str, Any]] = field(default_factory=dict)
+    hall_yield_threshold: float = 0.9
+    hall_yield_demoted_ids: tuple[str, ...] = ()
+    hall_waitlist_yielded_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,6 +48,14 @@ class ReconciliationReport:
             "target_theme_quota": dict(self.target_theme_quota),
             "actual_theme_counts": dict(self.actual_theme_counts),
             "all_passed": self.all_passed,
+            "hall_adjacency_violations": self.hall_adjacency_violations,
+            "hall_adjacency_preserved": self.hall_adjacency_preserved,
+            "hall_distribution": {
+                hall_id: dict(entry) for hall_id, entry in self.hall_distribution.items()
+            },
+            "hall_yield_threshold": self.hall_yield_threshold,
+            "hall_yield_demoted_ids": list(self.hall_yield_demoted_ids),
+            "hall_waitlist_yielded_ids": list(self.hall_waitlist_yielded_ids),
             "checks": [c.to_dict() for c in self.checks],
         }
 

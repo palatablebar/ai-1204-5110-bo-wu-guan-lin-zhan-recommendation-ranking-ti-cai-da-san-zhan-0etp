@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from exhibit_feed_rank.theme_window_mixer.contracts import MixedExhibitItem
@@ -71,6 +71,10 @@ class ClosingScheduleResult:
     max_per_theme_in_window: int
     total_slots: int
     cold_start_promoted_ids: tuple[str, ...]
+    hall_adjacency_required: bool = True
+    hall_adjacency_violations: int = 0
+    hall_adjacency_preserved: bool = True
+    hall_distribution: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,5 +87,9 @@ class ClosingScheduleResult:
             "max_per_theme_in_window": self.max_per_theme_in_window,
             "total_slots": self.total_slots,
             "cold_start_promoted_ids": list(self.cold_start_promoted_ids),
+            "hall_adjacency_required": self.hall_adjacency_required,
+            "hall_adjacency_violations": self.hall_adjacency_violations,
+            "hall_adjacency_preserved": self.hall_adjacency_preserved,
+            "hall_distribution": dict(self.hall_distribution),
             "ranked_items": [item.to_dict() for item in self.ranked_items],
         }

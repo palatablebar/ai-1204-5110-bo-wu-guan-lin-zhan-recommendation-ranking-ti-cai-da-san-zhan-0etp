@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Callable, Sequence
 
 from exhibit_feed_rank.booking_ctr_scorer.contracts import ScoredExhibit
@@ -20,6 +21,10 @@ RuleEvaluator = Callable[
     [ScoredExhibit, GalleryQuotaPolicy, int, float, int],
     ArbitrationRuleMatch | None,
 ]
+
+HALL_CROWD_YIELD_RULE_NAME = "P3_HALL_CROWD_YIELD_DEMOTE"
+DEFAULT_HALL_CROWD_YIELD_THRESHOLD = 0.9
+DEFAULT_HALL_YIELD_SCORE_MULTIPLIER = 0.6
 
 
 def _rule_emergency_closure(
@@ -109,6 +114,47 @@ def _rule_timed_entry_headroom(
     return None
 
 
+def _rule_hall_crowd_yield(
+    item: ScoredExhibit,
+    policy: GalleryQuotaPolicy,
+    party_size: int,
+    max_walk_minutes: float,
+    effective_cap: int,
+) -> ArbitrationRuleMatch | None:
+    """At >=90% of the effective hall cap, same-hall candidates are downgraded to yield.
+
+    This is a non-vetoing safety-yield rule: the hall stays bookable but its lower-scored
+    exhibits sink in the blended/final ranking and fall into the waitlist (overflow), yielding
+    slots to headroom-rich halls. Hard vetoes (P0/P1/P2/P3) still take strict precedence.
+    """
+    cand = item.candidate
+    live = cand.hall_live_visitors if cand is not None else 0
+    if effective_cap <= 0:
+        return None
+    threshold = float(getattr(policy, "hall_crowd_yield_threshold", DEFAULT_HALL_CROWD_YIELD_THRESHOLD))
+    if not math.isfinite(threshold) or threshold <= 0.0 or threshold > 1.0:
+        threshold = DEFAULT_HALL_CROWD_YIELD_THRESHOLD
+    occupancy = live / float(effective_cap)
+    if occupancy + 1e-12 >= threshold:
+        multiplier = float(
+            getattr(policy, "hall_yield_score_multiplier", DEFAULT_HALL_YIELD_SCORE_MULTIPLIER)
+        )
+        if not math.isfinite(multiplier) or multiplier < 0.0 or multiplier > 1.0:
+            multiplier = DEFAULT_HALL_YIELD_SCORE_MULTIPLIER
+        return ArbitrationRuleMatch(
+            rule_name=HALL_CROWD_YIELD_RULE_NAME,
+            priority=int(RulePriority.P3_HALL_CROWD_YIELD_DEMOTE),
+            action=ArbitrationAction.DEMOTE,
+            score_multiplier=multiplier,
+            detail=(
+                f"hall '{item.hall_id}' real-time occupancy {occupancy:.1%} reached yield threshold "
+                f"{threshold:.0%} of effective cap={effective_cap} (live={live}, policy v{policy.version}); "
+                f"same-hall waitlist exhibits downgraded by x{multiplier:.2f} to yield slots"
+            ),
+        )
+    return None
+
+
 def _rule_curator_mandatory_pin(
     item: ScoredExhibit,
     policy: GalleryQuotaPolicy,
@@ -177,6 +223,7 @@ DEFAULT_RULES: tuple[RuleEvaluator, ...] = (
     _rule_fire_code_hall_cap,
     _rule_expired_exhibit,
     _rule_timed_entry_headroom,
+    _rule_hall_crowd_yield,
     _rule_curator_mandatory_pin,
     _rule_low_confidence_demote,
     _rule_walk_distance_penalty,

@@ -101,13 +101,41 @@ class ExhibitRankRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/quota":
                 policy = pipeline.quota_service.get_active_policy()
                 allocation = pipeline.quota_service.compute_slot_allocation(policy)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "policy": policy.to_dict(),
-                        "allocation": allocation.to_dict(),
+                quota_payload: dict[str, Any] = {
+                    "policy": policy.to_dict(),
+                    "allocation": allocation.to_dict(),
+                    "hall_scheduling": {
+                        "crowd_yield_threshold": policy.hall_crowd_yield_threshold,
+                        "yield_score_multiplier": policy.hall_yield_score_multiplier,
+                        "adjacency_required": policy.hall_adjacency_required,
+                        "rule": (
+                            "adjacent final positions must not share a hall; when live occupancy "
+                            "reaches the yield threshold, same-hall waitlist exhibits are demoted"
+                        ),
                     },
-                )
+                }
+                # Deliver the most recent reconciled final hall distribution through the quota
+                # entry so curators can verify immediate convergence after a cap/version change.
+                recent_ledgers = pipeline.recorder_service.list_recent_ledgers(limit=1)
+                if recent_ledgers:
+                    latest = recent_ledgers[0]
+                    report = latest.reconciliation
+                    quota_payload["latest_hall_distribution"] = {
+                        "batch_id": latest.batch_id,
+                        "visitor_id": latest.visitor_id,
+                        "policy_version": latest.policy_version,
+                        "created_at": latest.created_at,
+                        "hall_adjacency_violations": report.hall_adjacency_violations,
+                        "hall_adjacency_preserved": report.hall_adjacency_preserved,
+                        "hall_yield_threshold": report.hall_yield_threshold,
+                        "hall_yield_demoted_ids": list(report.hall_yield_demoted_ids),
+                        "hall_waitlist_yielded_ids": list(report.hall_waitlist_yielded_ids),
+                        "hall_distribution": dict(report.hall_distribution),
+                        "all_passed": report.all_passed,
+                    }
+                else:
+                    quota_payload["latest_hall_distribution"] = None
+                self._send_json(HTTPStatus.OK, quota_payload)
                 return
 
             if path == "/api/quota/revisions":
@@ -203,6 +231,15 @@ class ExhibitRankRequestHandler(BaseHTTPRequestHandler):
                     theme_weights=body.get("theme_weights"),
                     updated_by=str(body.get("updated_by") or "http_curator"),
                     reason=str(body.get("reason") or "api policy update"),
+                    hall_crowd_yield_threshold=body.get("crowd_yield_threshold")
+                    if "crowd_yield_threshold" in body
+                    else body.get("hall_crowd_yield_threshold"),
+                    hall_yield_score_multiplier=body.get("yield_score_multiplier")
+                    if "yield_score_multiplier" in body
+                    else body.get("hall_yield_score_multiplier"),
+                    hall_adjacency_required=body.get("adjacency_required")
+                    if "adjacency_required" in body
+                    else body.get("hall_adjacency_required"),
                 )
                 updated = pipeline.quota_service.update_policy_optimistic(req)
                 self._send_json(HTTPStatus.OK, updated.to_dict())

@@ -17,6 +17,11 @@
     "ceramic": 0.25,
     "digital_art": 0.20
   },
+  "hall_scheduling": {
+    "crowd_yield_threshold": 0.9,
+    "yield_score_multiplier": 0.6,
+    "adjacency_required": true
+  },
   "ctr_model": {
     "temperature": 1.35,
     "min_confidence": 0.56,

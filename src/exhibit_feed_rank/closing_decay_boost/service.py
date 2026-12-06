@@ -38,8 +38,15 @@ class ClosingDecayBoostService:
     def config(self) -> DecayCurveConfig:
         return self._config
 
-    def apply_temporal_boost(self, mix_report: ThemeMixReport) -> ClosingScheduleResult:
-        return self._engine.apply(mix_report)
+    def apply_temporal_boost(
+        self,
+        mix_report: ThemeMixReport,
+        hall_adjacency_required: bool = True,
+    ) -> ClosingScheduleResult:
+        return self._engine.apply(
+            mix_report,
+            hall_adjacency_required=hall_adjacency_required,
+        )
 
     def preview_closing_boost(self, days_to_close: float) -> float:
         return compute_closing_urgency_boost(days_to_close, self._config)

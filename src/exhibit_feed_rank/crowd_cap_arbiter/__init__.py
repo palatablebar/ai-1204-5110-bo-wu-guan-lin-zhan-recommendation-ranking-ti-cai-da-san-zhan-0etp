@@ -1,5 +1,6 @@
 """M3 crowd_cap_arbiter: real-time exhibition hall crowd cap and multi-rule priority conflict arbitration."""
 
+from .arbiter import HALL_CROWD_YIELD_RULE_NAME
 from .contracts import (
     ArbitratedExhibit,
     ArbitrationAction,
@@ -17,5 +18,6 @@ __all__ = [
     "ArbitrationRuleMatch",
     "CrowdArbitrationSummary",
     "CrowdCapArbiterService",
+    "HALL_CROWD_YIELD_RULE_NAME",
     "RulePriority",
 ]

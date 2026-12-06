@@ -25,6 +25,9 @@ class PolicyConfigSnapshot:
     temporal_curve: dict[str, float | int]
     updated_by: str
     reason: str
+    hall_crowd_yield_threshold: float = 0.9
+    hall_yield_score_multiplier: float = 0.6
+    hall_adjacency_required: bool = True
 
 
 def utc_now_iso() -> str:
@@ -34,6 +37,19 @@ def utc_now_iso() -> str:
 def load_policy_config(config_path: str | Path) -> PolicyConfigSnapshot:
     path = Path(config_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
+    # Hall scheduling knobs may live under a dedicated "hall_scheduling" block or at top level.
+    hall_scheduling = raw.get("hall_scheduling") or {}
+    if not isinstance(hall_scheduling, dict):
+        hall_scheduling = {}
+    threshold = hall_scheduling.get(
+        "crowd_yield_threshold", raw.get("hall_crowd_yield_threshold", 0.9)
+    )
+    multiplier = hall_scheduling.get(
+        "yield_score_multiplier", raw.get("hall_yield_score_multiplier", 0.6)
+    )
+    adjacency = hall_scheduling.get(
+        "adjacency_required", raw.get("hall_adjacency_required", True)
+    )
     return PolicyConfigSnapshot(
         policy_id=str(raw["policy_id"]),
         total_slots=int(raw["total_slots"]),
@@ -48,6 +64,9 @@ def load_policy_config(config_path: str | Path) -> PolicyConfigSnapshot:
         },
         updated_by=str(raw.get("updated_by", "system_init")),
         reason=str(raw.get("reason", "bootstrap policy")),
+        hall_crowd_yield_threshold=float(threshold),
+        hall_yield_score_multiplier=float(multiplier),
+        hall_adjacency_required=bool(adjacency),
     )
 
 
@@ -124,12 +143,16 @@ class GalleryWalStore:
                     max_per_theme_in_window INTEGER NOT NULL,
                     hall_caps_json TEXT NOT NULL,
                     theme_weights_json TEXT NOT NULL,
+                    crowd_yield_threshold REAL NOT NULL DEFAULT 0.9,
+                    hall_yield_score_multiplier REAL NOT NULL DEFAULT 0.6,
+                    hall_adjacency_required INTEGER NOT NULL DEFAULT 1,
                     updated_by TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     reason TEXT NOT NULL
                 );
                 """
             )
+            self._migrate_quota_policy_columns(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS quota_revisions (
@@ -166,6 +189,21 @@ class GalleryWalStore:
                 ON rank_ledgers (created_at DESC);
                 """
             )
+
+    @staticmethod
+    def _migrate_quota_policy_columns(conn: sqlite3.Connection) -> None:
+        """Add hall-scheduling columns to databases created by older snapshots (idempotent)."""
+        existing = {str(row["name"]) for row in conn.execute("PRAGMA table_info(quota_policies)")}
+        migrations = (
+            ("crowd_yield_threshold", "REAL NOT NULL DEFAULT 0.9"),
+            ("hall_yield_score_multiplier", "REAL NOT NULL DEFAULT 0.6"),
+            ("hall_adjacency_required", "INTEGER NOT NULL DEFAULT 1"),
+        )
+        for column, declaration in migrations:
+            if column not in existing:
+                conn.execute(
+                    f"ALTER TABLE quota_policies ADD COLUMN {column} {declaration}"
+                )
 
     def journal_mode(self) -> str:
         conn = self.connect()

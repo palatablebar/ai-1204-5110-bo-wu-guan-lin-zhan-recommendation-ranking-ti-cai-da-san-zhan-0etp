@@ -15,6 +15,7 @@ from exhibit_feed_rank.core.gallery_wal_db import (
     GalleryWalStore,
     load_policy_config,
 )
+from exhibit_feed_rank.crowd_cap_arbiter import HALL_CROWD_YIELD_RULE_NAME
 from exhibit_feed_rank.crowd_cap_arbiter.service import CrowdCapArbiterService
 from exhibit_feed_rank.curator_quota_book.contracts import (
     QuotaUpdateRequest,
@@ -37,6 +38,56 @@ def default_policy_config_path() -> Path:
 
 def default_sample_path(filename: str) -> Path:
     return _project_root() / "sample_data" / filename
+
+
+def collect_hall_yield_context(arbitration: Any, mix_report: Any) -> tuple[list[str], list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive the 90% hall-crowd yield accounting from M3 decisions and M4 waitlist overflow.
+
+    Returns the yield-demoted exhibit ids (all allowed candidates triggering the hall-yield
+    rule), the subset that lands in the M4 overflow/waitlist (the "同厅候补展降级让位" set),
+    detailed yield records, and a compact list of every DEMOTE-winning allowed exhibit.
+    """
+    yield_ids: list[str] = []
+    yield_details: list[dict[str, Any]] = []
+    demoted_details: list[dict[str, Any]] = []
+
+    for item in arbitration.allowed_items:
+        decision = item.decision
+        triggered_names = {rule.rule_name for rule in decision.triggered_rules}
+        if decision.action.value == "DEMOTE":
+            demoted_details.append(
+                {
+                    "exhibit_id": item.exhibit_id,
+                    "hall_id": item.hall_id,
+                    "winning_rule": decision.winning_rule,
+                    "adjusted_score": round(decision.adjusted_score, 6),
+                    "hall_occupancy_ratio": round(decision.hall_occupancy_ratio, 6),
+                }
+            )
+        if HALL_CROWD_YIELD_RULE_NAME in triggered_names:
+            yield_match = next(
+                rule for rule in decision.triggered_rules if rule.rule_name == HALL_CROWD_YIELD_RULE_NAME
+            )
+            yield_ids.append(item.exhibit_id)
+            yield_details.append(
+                {
+                    "exhibit_id": item.exhibit_id,
+                    "hall_id": item.hall_id,
+                    "winning_rule": decision.winning_rule,
+                    "rule_name": HALL_CROWD_YIELD_RULE_NAME,
+                    "action": decision.action.value,
+                    "score_multiplier": yield_match.score_multiplier,
+                    "adjusted_score": round(decision.adjusted_score, 6),
+                    "effective_hall_cap": decision.effective_hall_cap,
+                    "hall_live_visitors": decision.hall_live_visitors,
+                    "hall_occupancy_ratio": round(decision.hall_occupancy_ratio, 6),
+                    "detail": yield_match.detail,
+                }
+            )
+
+    overflow_ids = {item.exhibit_id for item in getattr(mix_report, "overflow_items", ())}
+    waitlist_yielded_ids = [exhibit_id for exhibit_id in yield_ids if exhibit_id in overflow_ids]
+    return yield_ids, waitlist_yielded_ids, yield_details, demoted_details
 
 
 class MuseumRankPipeline:
@@ -73,14 +124,37 @@ class MuseumRankPipeline:
             policy=policy,
             slot_allocation=allocation,
         )
-        schedule = self.decay_service.apply_temporal_boost(mix_report)
+        schedule = self.decay_service.apply_temporal_boost(
+            mix_report,
+            hall_adjacency_required=policy.hall_adjacency_required,
+        )
+
+        yield_demoted_ids, waitlist_yielded_ids, hall_yield_exhibits, demoted_exhibits = (
+            collect_hall_yield_context(arbitration, mix_report)
+        )
+
         ledger = self.recorder_service.record_and_reconcile(
             visitor_id=visitor.visitor_id,
             schedule_result=schedule,
             policy=policy,
             slot_allocation=allocation,
             export_path=export_path,
+            hall_yield_demoted_ids=yield_demoted_ids,
+            hall_waitlist_yielded_ids=waitlist_yielded_ids,
         )
+
+        hall_distribution_section = {
+            "adjacency_required": policy.hall_adjacency_required,
+            "adjacent_same_hall_pairs": schedule.hall_adjacency_violations,
+            "adjacency_preserved": schedule.hall_adjacency_preserved,
+            "yield_threshold": policy.hall_crowd_yield_threshold,
+            "yield_score_multiplier": policy.hall_yield_score_multiplier,
+            "hall_counts": dict(schedule.hall_distribution),
+            "halls": dict(ledger.reconciliation.hall_distribution),
+            "yield_demoted_exhibit_ids": list(yield_demoted_ids),
+            "waitlist_yielded_exhibit_ids": list(waitlist_yielded_ids),
+        }
+
         return {
             "batch_id": ledger.batch_id,
             "visitor_id": visitor.visitor_id,
@@ -102,6 +176,9 @@ class MuseumRankPipeline:
                 "allowed_count": len(arbitration.allowed_items),
                 "vetoed_count": len(arbitration.vetoed_items),
                 "conflict_count": arbitration.conflict_count,
+                "hall_yield_threshold": policy.hall_crowd_yield_threshold,
+                "hall_yield_exhibits": hall_yield_exhibits,
+                "demoted_exhibits": demoted_exhibits,
                 "vetoed_exhibits": [
                     {
                         "exhibit_id": v.exhibit_id,
@@ -121,6 +198,7 @@ class MuseumRankPipeline:
                 "window_violations": mix_report.window_violations,
                 "channel_stats": [s.to_dict() for s in mix_report.channel_stats],
             },
+            "hall_distribution": hall_distribution_section,
             "schedule": schedule.to_dict(),
             "reconciliation": ledger.reconciliation.to_dict(),
             "exported_path": ledger.exported_path,
@@ -187,6 +265,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_quota.add_argument("--max-per-theme", type=int, default=None, help="Optional max items per theme in window")
     p_quota.add_argument("--hall-cap", action="append", default=[], help="Hall crowd cap override HALL_ID=CAP")
     p_quota.add_argument("--theme-weight", action="append", default=[], help="Theme quota weight THEME=WEIGHT")
+    p_quota.add_argument(
+        "--crowd-yield-threshold",
+        type=float,
+        default=None,
+        help="Occupancy ratio in [0,1] at/above which same-hall waitlist exhibits are downgraded (default 0.9)",
+    )
+    p_quota.add_argument(
+        "--yield-score-multiplier",
+        type=float,
+        default=None,
+        help="Score multiplier applied to hall-yielded exhibits (default 0.6)",
+    )
+    p_quota.add_argument(
+        "--hall-adjacency",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable the no-adjacent-same-hall final ordering constraint",
+    )
     p_quota.add_argument("--updated-by", default="curator_cli", help="Operator identifier")
     p_quota.add_argument("--reason", default="cli quota adjustment", help="Change justification")
 
@@ -248,6 +344,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             theme_weights=theme_weights,
             updated_by=args.updated_by,
             reason=args.reason,
+            hall_crowd_yield_threshold=args.crowd_yield_threshold,
+            hall_yield_score_multiplier=args.yield_score_multiplier,
+            hall_adjacency_required=args.hall_adjacency,
         )
         try:
             updated = pipeline.quota_service.update_policy_optimistic(req)

@@ -2,7 +2,7 @@
 
 ## 1. 业务目标与主链路
 
-本系统处理「观众博物馆临展候选列表 + 展厅实时客流 + 闭展倒计时」输入，输出兼顾预约转化率、消防限流合规、题材滑动窗打散与临闭展/新展冷启保量的终排清单。
+本系统处理「观众博物馆临展候选列表 + 展厅实时客流 + 闭展倒计时」输入，输出兼顾预约转化率、消防限流合规、题材滑动窗打散、**同一展厅相邻两位不得连续堆叠的厅位打散**、**展厅实时拥挤达到有效限流上限九成时同厅候补展降级让位**与临闭展/新展冷启保量的终排清单，并把终排厅位分布同步写入可对账台账。
 
 ```
 Visitor + Candidates (JSON)
@@ -16,16 +16,22 @@ Visitor + Candidates (JSON)
    ├──────────────────────────────────────────┐
    ▼                                          │
 [M3] crowd_cap_arbiter  ◄── [M6] curator_quota_book (SQLite WAL 乐观锁版本 + Hamilton 配额)
-   │ (CrowdArbitrationSummary)                │
+   │ (CrowdArbitrationSummary: P0/P1/P2/P3 硬拦截 + P3_HALL_CROWD_YIELD_DEMOTE 九成让位)
    ▼                                          │
 [M4] theme_window_mixer ◄─────────────────────┘
    │ (ThemeMixReport: 异构渠道校准 + 题材滑动窗打散 + 配额桶约束)
    ▼
-[M5] closing_decay_boost       ── 闭展倒计时半衰期加权 + 新展冷启保量 + 维持滑动窗约束
-   │ (ClosingScheduleResult)
+[M5] closing_decay_boost       ── 闭展倒计时半衰期加权 + 新展冷启保量 + 保滑动窗 + 厅位相邻去堆叠
+   │ (ClosingScheduleResult: hall_adjacency_violations / hall_distribution)
    ▼
-[M7] visit_rank_recorder       ── 6 项不变量对账 + SQLite WAL 台账落盘 + 原子 JSON 导出
+[M7] visit_rank_recorder       ── 7 项不变量对账（含 hall_adjacency_no_consecutive_stack）
+                                    + 厅位分布/让位谱系落盘 SQLite WAL + 原子 JSON 导出
 ```
+
+**厅位调度两条硬/软语义**：
+
+1. **相邻不同厅（硬约束，可行时必须满足）**：终排任意相邻两位 `hall_id` 必须不同。M5 以题材滑动窗贪心为得分最优基底，再用确定性局部交换/插入修复消除同厅连排；若厅位多重集在数学上不可排列（如全部展项同厅，最大厅计数 `> ceil(N/2)`），安全降级并在台账中如实记录不可避免的连排数，不崩溃、不误判。
+2. **九成拥挤让位（安全降级，不做配额拉平）**：当 `hall_live_visitors / effective_hall_cap >= hall_crowd_yield_threshold`（默认 `0.9`，可由 M6 策略配置）时，M3 新规则 `P3_HALL_CROWD_YIELD_DEMOTE`（优先级 70，介于 P3 硬否决 75 与 P4 策展置顶 60 之间）对该厅全部在选展项施加 `hall_yield_score_multiplier`（默认 `0.6`）的降级乘子；高转化热厅的强展项仍保留在终排（不强行拉平各厅配额、不牺牲预约率），但该厅低分展项会在 M4 选槽中沉入 `overflow_items`（候补），由 M7 记录为 `hall_waitlist_yielded_ids`。P0/P1/P2/P3 硬否决优先级始终高于该让位规则。
 
 ## 2. 模块依赖 DAG 约束
 
@@ -65,9 +71,9 @@ Visitor + Candidates (JSON)
 
 ### 3.3 SQLite WAL 持久化表结构
 
-- `quota_policies`：保存当前生效策略（`policy_id`、`version`、`total_slots`、`window_size`、`max_per_theme_in_window`、`hall_caps_json`、`theme_weights_json`），通过 `WHERE policy_id=? AND version=?` 原子 CAS 更新防止并发覆盖。
+- `quota_policies`：保存当前生效策略（`policy_id`、`version`、`total_slots`、`window_size`、`max_per_theme_in_window`、`hall_caps_json`、`theme_weights_json`、`crowd_yield_threshold`（默认 0.9）、`hall_yield_score_multiplier`（默认 0.6）、`hall_adjacency_required`（默认 1）），通过 `WHERE policy_id=? AND version=?` 原子 CAS 更新防止并发覆盖；旧库启动时幂等 `ALTER TABLE ADD COLUMN` 补齐厅位调度列。
 - `quota_revisions`：记录每次策略版本升级的 `from_version -> to_version` 快照与操作人审计。
-- `rank_ledgers`：持久化终排批次结果、策略版本号、对账检查明细与原子导出路径。
+- `rank_ledgers`：持久化终排批次结果、策略版本号、对账检查明细（`quota_report_json` 内新增 `hall_adjacency_violations`、`hall_adjacency_preserved`、`hall_distribution`（每厅 `selected_count/positions/policy_cap/effective_hall_cap/live_visitors_peak/occupancy_ratio_peak/at_yield_threshold`）、`hall_yield_threshold`、`hall_yield_demoted_ids`、`hall_waitlist_yielded_ids`）与原子导出路径。
 
 ## 4. 对账不变量清单（M7）
 
@@ -77,3 +83,10 @@ Visitor + Candidates (JSON)
 4. `slot_capacity_bound`：输出展项数不超过 `policy.total_slots`。
 5. `finite_scores_and_positions`：全部最终得分有限（无 `NaN`/`Inf`）且排位严格连续 `1..N`。
 6. `sliding_window_theme_diversity`：在候选包含多种题材时，任意长度为 `window_size` 的连续窗口内同一题材不超过 `max_per_theme_in_window`。
+7. `hall_adjacency_no_consecutive_stack`：终排任意相邻两位不得同厅（`count_adjacent_hall_violations == 0`）。若厅位多重集本身不可排列（最大厅计数 `> ceil(N/2)`，例如全部展项同厅），判定为「不可避免连排」并通过检查，台账 `detail` 记录不可避免对数；若厅位可行却仍残留连排则检查失败、`all_passed=false`。同一份 `hall_distribution`（每厅入选数、排位、有效限流上限、峰值在厅人数/占用率、是否越过九成让位线）随 `quota_report_json` 落盘并经 `GET /api/ledgers/<batch_id>` 交付。
+
+## 5. 版本换版即时收敛与入口交付
+
+- 每次 `MuseumRankPipeline.run_rerank` 与 `POST /api/rerank` 都从 M6 WAL 读取**当前生效策略**（含下调后的 `hall_caps` 与 `version`），M3 裁决、M4 选槽、M5 厅位重排、M7 台账全部携带同一新版本号；策展台账下调展厅限流上限并 CAS 换版（如 `hall_south_digital: 220 -> 160`，实时 145 人对应占用率 `65.9% -> 90.6%`）后，下一次终排即按新上限与九成让位规则即时收敛，无需重启或清缓存。
+- 终排厅位分布由既有两个入口交付：排序入口 `POST /api/rerank`（响应顶层 `hall_distribution` 与 `schedule.hall_distribution`）与对账台账入口 `GET /api/ledgers/<batch_id>`；配额入口 `GET /api/quota` 额外返回 `hall_scheduling`（阈值/乘子/相邻约束开关）与最近一条台账的 `latest_hall_distribution`，`POST /api/quota/update` 与 CLI `update-quota --crowd-yield-threshold/--yield-score-multiplier/--hall-adjacency[=false]` 可调整厅位调度策略并受乐观锁版本保护（陈旧版本 HTTP 409 / CLI 退出码 2）。
+- 设计取舍：厅位约束只作用于**顺序重排与安全降级评分**，不按厅强行拉平 Hamilton 配额，因此高转化热厅的强展项保留曝光与预约率，拥堵通过「相邻打散 + 九成候补让位 + 超限硬否决」三层机制消解。

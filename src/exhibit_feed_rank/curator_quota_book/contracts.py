@@ -31,6 +31,9 @@ class GalleryQuotaPolicy:
     updated_by: str
     updated_at: str
     reason: str
+    hall_crowd_yield_threshold: float = 0.9
+    hall_yield_score_multiplier: float = 0.6
+    hall_adjacency_required: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +47,9 @@ class GalleryQuotaPolicy:
             "updated_by": self.updated_by,
             "updated_at": self.updated_at,
             "reason": self.reason,
+            "hall_crowd_yield_threshold": self.hall_crowd_yield_threshold,
+            "hall_yield_score_multiplier": self.hall_yield_score_multiplier,
+            "hall_adjacency_required": self.hall_adjacency_required,
         }
 
 
@@ -78,6 +84,9 @@ class QuotaUpdateRequest:
     theme_weights: dict[str, float] | None = None
     updated_by: str = "curator_operator"
     reason: str = "live crowd and quota adjustment"
+    hall_crowd_yield_threshold: float | None = None
+    hall_yield_score_multiplier: float | None = None
+    hall_adjacency_required: bool | None = None
 
 
 @dataclass(frozen=True)

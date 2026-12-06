@@ -15,6 +15,11 @@ from .contracts import (
     DecayCurveConfig,
     ScheduleRankedExhibit,
 )
+from .hall_layout import (
+    count_adjacent_hall_violations,
+    hall_counts,
+    hall_multiset_feasible,
+)
 
 
 def compute_closing_urgency_boost(days_to_close: float, config: DecayCurveConfig) -> float:
@@ -76,6 +81,173 @@ def _check_window_preserved(
     return True
 
 
+def _count_theme_window_violations(
+    themes: Sequence[str],
+    window_size: int,
+    max_per_theme: int,
+) -> int:
+    if window_size <= 1 or len(themes) <= 1:
+        return 0
+    violations = 0
+    for start in range(len(themes)):
+        end = min(len(themes), start + window_size)
+        counts: dict[str, int] = {}
+        for t in themes[start:end]:
+            counts[t] = counts.get(t, 0) + 1
+        if any(c > max_per_theme for c in counts.values()):
+            violations += 1
+    return violations
+
+
+def _candidate_violation_counts(
+    seq: Sequence[ScheduleRankedExhibit],
+    window_size: int,
+    max_per_theme: int,
+) -> tuple[int, int]:
+    halls = [item.hall_id for item in seq]
+    themes = [item.theme for item in seq]
+    return (
+        count_adjacent_hall_violations(halls),
+        _count_theme_window_violations(themes, window_size, max_per_theme),
+    )
+
+
+def _repair_hall_adjacency(
+    ordered: list[ScheduleRankedExhibit],
+    window_size: int,
+    max_per_theme: int,
+) -> list[ScheduleRankedExhibit]:
+    """Deterministic local-move repair eliminating adjacent same-hall stacks.
+
+    Starts from the theme-window-optimal greedy order and applies the first deterministic
+    swap/insertion move that strictly reduces hall conflicts while never increasing
+    theme-window violations. Only runs for hall multisets that admit a no-adjacent
+    arrangement; for structurally impossible multisets (e.g. every exhibit in one hall) the
+    score/theme-optimal order is left untouched and the unavoidable pairs are counted.
+    """
+    halls = [item.hall_id for item in ordered]
+    if not hall_multiset_feasible(halls):
+        return ordered
+
+    current_hall_violations, baseline_theme_violations = _candidate_violation_counts(
+        ordered, window_size, max_per_theme
+    )
+    if current_hall_violations == 0:
+        return ordered
+
+    seq = list(ordered)
+    max_moves = max(1, len(seq) * len(seq) + 4)
+
+    for _ in range(max_moves):
+        conflict_idx = next(
+            (i for i in range(len(seq) - 1) if seq[i].hall_id == seq[i + 1].hall_id),
+            None,
+        )
+        if conflict_idx is None:
+            break
+
+        candidates: list[list[ScheduleRankedExhibit]] = []
+
+        # Move 1/2: swap either item of the conflicting pair with any later position.
+        for anchor in (conflict_idx + 1, conflict_idx):
+            for j in range(conflict_idx + 2, len(seq)):
+                swapped = list(seq)
+                swapped[anchor], swapped[j] = swapped[j], swapped[anchor]
+                candidates.append(swapped)
+
+        # Move 3: relocate either item of the conflicting pair to every other gap.
+        for anchor in (conflict_idx + 1, conflict_idx):
+            item = seq[anchor]
+            without = [x for idx, x in enumerate(seq) if idx != anchor]
+            for gap in range(len(without) + 1):
+                if gap == anchor:
+                    continue  # same gap as original
+                inserted = list(without)
+                inserted.insert(gap, item)
+                candidates.append(inserted)
+
+        accepted = None
+        for candidate in candidates:
+            hall_violations, theme_violations = _candidate_violation_counts(
+                candidate, window_size, max_per_theme
+            )
+            if (
+                hall_violations < current_hall_violations
+                and theme_violations <= baseline_theme_violations
+            ):
+                accepted = candidate
+                current_hall_violations = hall_violations
+                break
+
+        if accepted is None:
+            break
+        seq = accepted
+    return seq
+
+
+def _search_joint_constraint_order(
+    scored_pool: Sequence[ScheduleRankedExhibit],
+    window_size: int,
+    max_per_theme: int,
+    node_budget: int = 200_000,
+) -> list[ScheduleRankedExhibit] | None:
+    """Bounded deterministic DFS for an ordering satisfying BOTH constraints.
+
+    Candidates are tried in the same score-faithful order as the greedy sort, so the first
+    complete solution is the lexicographically highest-score feasible permutation (with
+    backtracking). Returns None when the search budget is exhausted or no joint feasible
+    ordering exists (the caller keeps the best-effort repaired order).
+    """
+    ordered_pool = sorted(
+        scored_pool,
+        key=lambda it: (-it.final_schedule_score, it.days_to_close, it.exhibit_id),
+    )
+    n = len(ordered_pool)
+    if n == 0:
+        return []
+
+    budget = {"nodes": 0}
+    dead_states: set[tuple] = set()
+    solution: list[int] = []
+
+    def recent_theme_count(recent: Sequence[str], theme: str) -> int:
+        return sum(1 for t in recent if t == theme)
+
+    def dfs(remaining: tuple[int, ...], last_hall: str | None, recent_themes: tuple[str, ...]) -> bool:
+        budget["nodes"] += 1
+        if budget["nodes"] > node_budget:
+            return False
+        if not remaining:
+            return True
+        state = (remaining, last_hall, recent_themes)
+        if state in dead_states:
+            return False
+
+        for idx in remaining:
+            item = ordered_pool[idx]
+            if window_size > 1 and recent_theme_count(recent_themes, item.theme) >= max_per_theme:
+                continue
+            if last_hall is not None and item.hall_id == last_hall:
+                continue
+            new_recent = recent_themes + (item.theme,)
+            if window_size > 1:
+                new_recent = new_recent[-(window_size - 1) :]
+            else:
+                new_recent = ()
+            next_remaining = tuple(x for x in remaining if x != idx)
+            solution.append(idx)
+            if dfs(next_remaining, item.hall_id, new_recent):
+                return True
+            solution.pop()
+
+        dead_states.add(state)
+        return False
+
+    if dfs(tuple(range(n)), None, ()):
+        return [ordered_pool[idx] for idx in solution]
+    return None
+
+
 class ClosingDecayBoostEngine:
     """Applies temporal urgency and cold-start floor curves while maintaining theme window constraints."""
 
@@ -118,12 +290,13 @@ class ClosingDecayBoostEngine:
             mixed_item=mixed,
         )
 
-    def _window_aware_reorder(
+    def _theme_window_greedy(
         self,
         scored_pool: list[ScheduleRankedExhibit],
         window_size: int,
         max_per_theme: int,
     ) -> list[ScheduleRankedExhibit]:
+        """Legacy score-faithful greedy ordering enforcing the sliding theme window."""
         remaining = sorted(
             scored_pool,
             key=lambda it: (-it.final_schedule_score, it.days_to_close, it.exhibit_id),
@@ -144,7 +317,54 @@ class ClosingDecayBoostEngine:
             themes.append(chosen.theme)
         return ordered
 
-    def apply(self, mix_report: ThemeMixReport) -> ClosingScheduleResult:
+    def _window_aware_reorder(
+        self,
+        scored_pool: list[ScheduleRankedExhibit],
+        window_size: int,
+        max_per_theme: int,
+        hall_adjacency_required: bool = True,
+    ) -> list[ScheduleRankedExhibit]:
+        """Final ordering preserving the theme window and de-stacking adjacent same halls.
+
+        The theme-window greedy stays the primary score-faithful order (preserving the
+        established sliding-window invariant and all prior ordering semantics); a bounded
+        deterministic local-move repair then removes adjacent same-hall stacks whenever a
+        theme-preserving move exists. If the local repair stalls on an adversarial layout, a
+        bounded joint-constraint DFS finds a feasible permutation. Structurally infeasible
+        hall multisets are returned unchanged and their unavoidable pairs are counted by the
+        caller/reconciler.
+        """
+        ordered = self._theme_window_greedy(scored_pool, window_size, max_per_theme)
+        if not hall_adjacency_required:
+            return ordered
+
+        halls = [item.hall_id for item in ordered]
+        if not hall_multiset_feasible(halls):
+            return ordered
+
+        repaired = _repair_hall_adjacency(ordered, window_size, max_per_theme)
+        if count_adjacent_hall_violations([item.hall_id for item in repaired]) == 0:
+            return repaired
+
+        joint_order = _search_joint_constraint_order(
+            scored_pool, window_size=window_size, max_per_theme=max_per_theme
+        )
+        if joint_order is not None:
+            joint_hall_violations = count_adjacent_hall_violations(
+                [item.hall_id for item in joint_order]
+            )
+            joint_theme_violations = _count_theme_window_violations(
+                [item.theme for item in joint_order], window_size, max_per_theme
+            )
+            if joint_hall_violations == 0 and joint_theme_violations == 0:
+                return joint_order
+        return repaired
+
+    def apply(
+        self,
+        mix_report: ThemeMixReport,
+        hall_adjacency_required: bool = True,
+    ) -> ClosingScheduleResult:
         if not mix_report.items:
             return ClosingScheduleResult(
                 policy_version=mix_report.policy_version,
@@ -156,6 +376,10 @@ class ClosingDecayBoostEngine:
                 max_per_theme_in_window=mix_report.max_per_theme_in_window,
                 total_slots=mix_report.total_slots,
                 cold_start_promoted_ids=(),
+                hall_adjacency_required=hall_adjacency_required,
+                hall_adjacency_violations=0,
+                hall_adjacency_preserved=True,
+                hall_distribution={},
             )
 
         selected_scored = [self._score_candidate(item) for item in mix_report.items]
@@ -190,6 +414,7 @@ class ClosingDecayBoostEngine:
             selected_scored,
             window_size=mix_report.window_size,
             max_per_theme=mix_report.max_per_theme_in_window,
+            hall_adjacency_required=hall_adjacency_required,
         )
 
         final_items: list[ScheduleRankedExhibit] = []
@@ -222,6 +447,9 @@ class ClosingDecayBoostEngine:
             window_size=mix_report.window_size,
             max_per_theme=mix_report.max_per_theme_in_window,
         )
+        halls_final = [it.hall_id for it in final_items]
+        hall_violations = count_adjacent_hall_violations(halls_final) if hall_adjacency_required else 0
+        hall_preserved = hall_violations == 0
         return ClosingScheduleResult(
             policy_version=mix_report.policy_version,
             ranked_items=tuple(final_items),
@@ -232,4 +460,8 @@ class ClosingDecayBoostEngine:
             max_per_theme_in_window=mix_report.max_per_theme_in_window,
             total_slots=mix_report.total_slots,
             cold_start_promoted_ids=tuple(promoted_ids),
+            hall_adjacency_required=hall_adjacency_required,
+            hall_adjacency_violations=hall_violations,
+            hall_adjacency_preserved=hall_preserved,
+            hall_distribution=hall_counts(halls_final),
         )
